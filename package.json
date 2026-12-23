@@ -1,6 +1,6 @@
 {
   "name": "whidbey-dashboard",
-  "version": "1.30.4",
+  "version": "1.30.5",
   "description": "",
   "main": "index.js",
   "scripts": {

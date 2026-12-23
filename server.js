@@ -2392,6 +2392,10 @@ const FERRY_GPS_TRAILING_MISSED_GRACE_MS = 10 * 60 * 1000;
 const FERRY_OPERATIONAL_HORIZON_MS = 4 * 60 * 60 * 1000;
 const FERRY_GPS_STATE_SAMPLE_COUNT = 3;
 const FERRY_GPS_STATE_RECENCY_MS = 30 * 60 * 1000;
+// One-boat mode looks back this many operational cycles for departures. A boat
+// in normal two-boat service departs once per cycle, so a one-cycle window
+// drops any boat that is merely running a few minutes late.
+const FERRY_ONE_BOAT_LOOKBACK_CYCLES = 2;
 const FERRY_GPS_MIN_PROGRESS_PER_MINUTE = 0.0025;
 // Window over which the underway ETA velocity is smoothed (least-squares slope).
 // Longer than the short classification window so the projected departure stays
@@ -3160,10 +3164,11 @@ function ferryOperationalScheduleBounds(day) {
 }
 
 function ferryRecentPassageVesselIds(day, nowMs) {
+  const lookbackMs = FERRY_ONE_BOAT_LOOKBACK_CYCLES * ferryOperationalCycleMs(ferryRouteForDay(day));
   const ids = new Set();
   for (const departure of ferryGpsObservedDepartures(day)) {
     if (!Number.isFinite(departure?.ms)) continue;
-    if (departure.ms > nowMs || nowMs - departure.ms > FERRY_GPS_STATE_RECENCY_MS) continue;
+    if (departure.ms > nowMs || nowMs - departure.ms > lookbackMs) continue;
     ids.add(departure.vesselId || departure.vesselName || 'Unknown');
   }
   return ids;

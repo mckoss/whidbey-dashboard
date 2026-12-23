@@ -2127,6 +2127,48 @@ test('ferry/departures endpoint — one-boat operation does not invent the missi
     'one-boat operational mode suppresses the other vessel from forecasting');
 });
 
+test('ferry/departures endpoint — a late docked boat stays in two-boat service', async () => {
+  // Real case, 2026-12-23 13:09 PST: Tokitae left Mukilteo 12:35 and was still
+  // loading at Clinton for its 13:00 sailing. More than 30 minutes since its
+  // last departure must not make the server assume one-boat operation.
+  const historyDate = '2026-06-18';
+  const at = (h, m) => Date.UTC(2026, 5, 18, h, m);
+  const sampledAtMs = at(16, 9);
+  const historyDir = join(dataDir, 'ferry-history');
+  await mkdir(historyDir, { recursive: true });
+  await writeFerryHistoryFixture(historyDir, historyDate, {
+    date: historyDate,
+    generatedAt: new Date(sampledAtMs).toISOString(),
+    sampledAtMs,
+    trips: [
+      ...[at(14, 0), at(15, 30), at(16, 0), at(16, 30), at(17, 0)]
+        .map(ms => ferryTestTrip(historyDate, 'clinton-to-mukilteo', 5, 14, ms)),
+      ...[at(14, 0), at(15, 30), at(16, 0), at(16, 30), at(17, 5)]
+        .map(ms => ferryTestTrip(historyDate, 'mukilteo-to-clinton', 14, 5, ms)),
+    ],
+    vesselSamples: [
+      ferryTestSample(at(15, 30), 'Tokitae', 68, 1, { atDock: true }),
+      ferryTestSample(at(15, 36), 'Tokitae', 68, 0.8, { atDock: false, arrivingTerminalId: 5 }),
+      ferryTestSample(at(15, 46), 'Tokitae', 68, 0.4, { atDock: false, arrivingTerminalId: 5 }),
+      ferryTestSample(at(15, 57), 'Tokitae', 68, 0, { atDock: true }),
+      ferryTestSample(sampledAtMs, 'Tokitae', 68, 0, { atDock: true }),
+      ferryTestSample(at(15, 40), 'Suquamish', 75, 0, { atDock: true }),
+      ferryTestSample(at(15, 49), 'Suquamish', 75, 0.2, { atDock: false, arrivingTerminalId: 14 }),
+      ferryTestSample(at(15, 57), 'Suquamish', 75, 0.6, { atDock: false, arrivingTerminalId: 14 }),
+      ferryTestSample(at(16, 6), 'Suquamish', 75, 1, { atDock: true }),
+      ferryTestSample(sampledAtMs, 'Suquamish', 75, 1, { atDock: true }),
+    ],
+    currentVessels: [],
+  });
+
+  const d = await getJson(`/api/ferry/departures?date=${historyDate}`);
+  assert.equal(d.resolvedSailings[`5:${at(16, 0)}`].vesselName, 'Tokitae', 'the late boat still owns its overdue sailing');
+  assert.equal(d.resolvedSailings[`5:${at(16, 0)}`].status, 'projected');
+  assert.equal(d.resolvedSailings[`14:${at(16, 0)}`].vesselName, 'Suquamish');
+  assert.equal(d.resolvedSailings[`14:${at(16, 30)}`].vesselName, 'Tokitae', 'the following sailing is not left blank');
+  assert.equal(d.resolvedSailings[`5:${at(16, 30)}`].vesselName, 'Suquamish');
+});
+
 test('ferry/departures endpoint — GPS reversal is surfaced as returning without a departure', async () => {
   const historyDate = '2026-06-29';
   const sampledAtMs = Date.UTC(2026, 5, 29, 16, 0);
