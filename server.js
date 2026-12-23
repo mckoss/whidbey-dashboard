@@ -3237,6 +3237,10 @@ function ferryVesselStatusSummary(day, nowMs = Date.now(), terminalTurnarounds =
     const expectedSign = expectedTerminalId === route.primary.id ? -1 :
       (expectedTerminalId === route.secondary.id ? 1 : 0);
     const motionSign = Math.abs(progressPerMinute) >= FERRY_GPS_MIN_PROGRESS_PER_MINUTE ? Math.sign(progressPerMinute) : 0;
+    // WSF's LeftDock stamp proves a crossing is in progress even when progress is
+    // flat: pulling away, or on final approach where it saturates before the dock.
+    const wsfUnderway = latest.atDock === false && Number.isFinite(latest.leftDockMs) && expectedSign !== 0;
+    const travelSign = motionSign || (wsfUnderway ? expectedSign : 0);
 
     // Which dock (if any) is this boat at? WSF's atDock flag (wide zone) or the
     // tight dock zone when the flag is absent.
@@ -3283,15 +3287,15 @@ function ferryVesselStatusSummary(day, nowMs = Date.now(), terminalTurnarounds =
       statuses[track.key] = ferryReturningStatus(track, latest, reversed ? 'gps-motion-reversal' : 'not-making-way-to-expected-dock');
       continue;
     }
-    if (motionSign === 0) continue;
+    if (travelSign === 0) continue;
 
     // Underway ETA. Prefer WSDOT's own published vessel ETA — it is already
     // smoothed and is far steadier than extrapolating an instantaneous GPS slope,
     // which swings wildly sample-to-sample when the boat is far out or slowing on
     // approach. Fall back to a least-squares velocity (robust to single-sample
     // jitter) over a longer window when WSF gives no ETA.
-    const destinationTerminalId = motionSign > 0 ? route.secondary.id : route.primary.id;
-    const remainingProgress = motionSign > 0 ? 1 - latest.pct : latest.pct;
+    const destinationTerminalId = travelSign > 0 ? route.secondary.id : route.primary.id;
+    const remainingProgress = travelSign > 0 ? 1 - latest.pct : latest.pct;
     const smoothedPpm = ferryRobustProgressPerMinute(
       track.points.filter(point =>
         point.ms <= nowMs &&
@@ -3299,11 +3303,18 @@ function ferryVesselStatusSummary(day, nowMs = Date.now(), terminalTurnarounds =
         point.atDock !== true));
     const etaPpm = Math.abs(smoothedPpm) >= FERRY_GPS_MIN_PROGRESS_PER_MINUTE ? smoothedPpm : progressPerMinute;
     // WSF publishes no ETA for the first minutes of a crossing, when the boat is
-    // still accelerating. Never extrapolate past 1.5 normal crossings.
-    const derivedEtaMs = latest.ms + Math.round(Math.min(
-      (remainingProgress / Math.abs(etaPpm)) * 60000,
-      route.crossingEstimateMs * 1.5
-    ));
+    // still accelerating and its speed says little about arrival. Use LeftDock
+    // plus a normal crossing when known; otherwise extrapolate speed, but never
+    // past 1.5 normal crossings.
+    const derivedEtaMs = wsfUnderway
+      ? Math.round(Math.max(
+        latest.leftDockMs + route.crossingEstimateMs,
+        latest.ms + remainingProgress * route.crossingEstimateMs
+      ))
+      : latest.ms + Math.round(Math.min(
+        (remainingProgress / Math.abs(etaPpm)) * 60000,
+        route.crossingEstimateMs * 1.5
+      ));
     const wsfEtaMs = latest.etaMs;
     const etaMs = Number.isFinite(wsfEtaMs) &&
       wsfEtaMs > latest.ms &&

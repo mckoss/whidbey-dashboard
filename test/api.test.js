@@ -1022,7 +1022,7 @@ test('ferry/history recorder — matches swapped underway vessels with blank WSF
     'does not label a vessel returning just because recent GPS motion is missing');
   assert.match(source, /expectedSign && motionSign !== 0 && motionSign !== expectedSign/,
     'returning requires active motion away from the expected destination');
-  assert.match(source, /if \(motionSign === 0\) continue;/,
+  assert.match(source, /if \(travelSign === 0\) continue;/,
     'idle or dock-adjacent vessels are not treated as returning');
 });
 
@@ -2198,6 +2198,38 @@ test('ferry/departures endpoint — dock time does not inflate a just-departed b
   assert.equal(tokitae.status, 'underway-to-mukilteo');
   assert.ok(tokitae.etaMs > sampledAtMs && tokitae.etaMs <= sampledAtMs + 30 * 60 * 1000,
     'ETA is within 1.5 normal crossings');
+  assert.equal(d.resolvedSailings[`14:${at(16, 30)}`].vesselName, 'Tokitae');
+});
+
+test('ferry/departures endpoint — a boat on final approach is not dropped when progress saturates', async () => {
+  // Real case, 2026-12-23 13:29 PST: progress reads 100% a few hundred meters
+  // short of the Mukilteo dock while WSF still reports the crossing underway.
+  const historyDate = '2026-06-20';
+  const at = (h, m) => Date.UTC(2026, 5, 20, h, m);
+  const sampledAtMs = at(16, 30);
+  const historyDir = join(dataDir, 'ferry-history');
+  await mkdir(historyDir, { recursive: true });
+  const approach = { atDock: false, arrivingTerminalId: 14, departingTerminalId: 5, leftDockMs: at(16, 12), etaMs: at(16, 31) };
+  await writeFerryHistoryFixture(historyDir, historyDate, {
+    date: historyDate,
+    generatedAt: new Date(sampledAtMs).toISOString(),
+    sampledAtMs,
+    trips: [
+      ...[at(16, 0), at(17, 0)].map(ms => ferryTestTrip(historyDate, 'clinton-to-mukilteo', 5, 14, ms)),
+      ...[at(16, 30), at(17, 30)].map(ms => ferryTestTrip(historyDate, 'mukilteo-to-clinton', 14, 5, ms)),
+    ],
+    vesselSamples: [
+      ferryTestSample(at(16, 10), 'Tokitae', 68, 0, { atDock: true }),
+      ferryTestSample(at(16, 20), 'Tokitae', 68, 0.5, approach),
+      ...[28, 29, 30].map(m => ferryTestSample(at(16, m), 'Tokitae', 68, 1, approach)),
+    ],
+    currentVessels: [],
+  });
+
+  const d = await getJson(`/api/ferry/departures?date=${historyDate}`);
+  const tokitae = Object.values(d.vesselStatuses).find(v => v.vesselName === 'Tokitae');
+  assert.equal(tokitae?.status, 'underway-to-mukilteo');
+  assert.equal(tokitae.etaMs, at(16, 31), 'keeps the WSF ETA');
   assert.equal(d.resolvedSailings[`14:${at(16, 30)}`].vesselName, 'Tokitae');
 });
 
