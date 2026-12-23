@@ -2169,6 +2169,38 @@ test('ferry/departures endpoint — a late docked boat stays in two-boat service
   assert.equal(d.resolvedSailings[`5:${at(16, 30)}`].vesselName, 'Suquamish');
 });
 
+test('ferry/departures endpoint — dock time does not inflate a just-departed boat ETA', async () => {
+  // Real case, 2026-12-23 13:15 PST: two minutes out of Clinton with no WSF ETA
+  // yet, Tokitae was projected to reach Mukilteo three hours later.
+  const historyDate = '2026-06-19';
+  const at = (h, m) => Date.UTC(2026, 5, 19, h, m);
+  const sampledAtMs = at(16, 15);
+  const historyDir = join(dataDir, 'ferry-history');
+  await mkdir(historyDir, { recursive: true });
+  await writeFerryHistoryFixture(historyDir, historyDate, {
+    date: historyDate,
+    generatedAt: new Date(sampledAtMs).toISOString(),
+    sampledAtMs,
+    trips: [
+      ...[at(16, 0), at(17, 0)].map(ms => ferryTestTrip(historyDate, 'clinton-to-mukilteo', 5, 14, ms)),
+      ...[at(16, 30), at(17, 30)].map(ms => ferryTestTrip(historyDate, 'mukilteo-to-clinton', 14, 5, ms)),
+    ],
+    vesselSamples: [
+      ...[3, 5, 7, 9, 11, 13].map(m => ferryTestSample(at(16, m), 'Tokitae', 68, 0, { atDock: true })),
+      ferryTestSample(at(16, 14), 'Tokitae', 68, 0.03, { atDock: false, arrivingTerminalId: 14 }),
+      ferryTestSample(sampledAtMs, 'Tokitae', 68, 0.06, { atDock: false, arrivingTerminalId: 14 }),
+    ],
+    currentVessels: [],
+  });
+
+  const d = await getJson(`/api/ferry/departures?date=${historyDate}`);
+  const tokitae = Object.values(d.vesselStatuses).find(v => v.vesselName === 'Tokitae');
+  assert.equal(tokitae.status, 'underway-to-mukilteo');
+  assert.ok(tokitae.etaMs > sampledAtMs && tokitae.etaMs <= sampledAtMs + 30 * 60 * 1000,
+    'ETA is within 1.5 normal crossings');
+  assert.equal(d.resolvedSailings[`14:${at(16, 30)}`].vesselName, 'Tokitae');
+});
+
 test('ferry/departures endpoint — GPS reversal is surfaced as returning without a departure', async () => {
   const historyDate = '2026-06-29';
   const sampledAtMs = Date.UTC(2026, 5, 29, 16, 0);

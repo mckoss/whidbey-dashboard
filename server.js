@@ -3293,9 +3293,17 @@ function ferryVesselStatusSummary(day, nowMs = Date.now(), terminalTurnarounds =
     const destinationTerminalId = motionSign > 0 ? route.secondary.id : route.primary.id;
     const remainingProgress = motionSign > 0 ? 1 - latest.pct : latest.pct;
     const smoothedPpm = ferryRobustProgressPerMinute(
-      track.points.filter(point => point.ms <= nowMs && nowMs - point.ms <= FERRY_GPS_VELOCITY_WINDOW_MS));
+      track.points.filter(point =>
+        point.ms <= nowMs &&
+        nowMs - point.ms <= FERRY_GPS_VELOCITY_WINDOW_MS &&
+        point.atDock !== true));
     const etaPpm = Math.abs(smoothedPpm) >= FERRY_GPS_MIN_PROGRESS_PER_MINUTE ? smoothedPpm : progressPerMinute;
-    const derivedEtaMs = latest.ms + Math.round((remainingProgress / Math.abs(etaPpm)) * 60000);
+    // WSF publishes no ETA for the first minutes of a crossing, when the boat is
+    // still accelerating. Never extrapolate past 1.5 normal crossings.
+    const derivedEtaMs = latest.ms + Math.round(Math.min(
+      (remainingProgress / Math.abs(etaPpm)) * 60000,
+      route.crossingEstimateMs * 1.5
+    ));
     const wsfEtaMs = latest.etaMs;
     const etaMs = Number.isFinite(wsfEtaMs) &&
       wsfEtaMs > latest.ms &&
