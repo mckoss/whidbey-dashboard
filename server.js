@@ -45,6 +45,8 @@ const CONFIG = {
   sessionSecret: configuredSessionSecret || randomUUID(),
   sessionSecretConfigured: Boolean(configuredSessionSecret),
   noaaStation: String(configValue('noaaStation', '9445526')),
+  // Gauge whose measured-minus-predicted water level adjusts the tide chart.
+  tideSurgeStation: String(configValue('tideSurgeStation', '9447130')),
   noaaBaseUrl: String(configValue('noaaBaseUrl', 'https://api.tidesandcurrents.noaa.gov')).replace(/\/+$/, ''),
   nwsBaseUrl: String(configValue('nwsBaseUrl', 'https://api.weather.gov')).replace(/\/+$/, ''),
   nwsUserAgent: String(configValue('nwsUserAgent', 'whidbey-dashboard (mckoss.com)')).trim(),
@@ -73,7 +75,7 @@ const FERRY_ROUTES = {
     historyDir: CONFIG.ferryHistoryDir,
     crossingEstimateMs: 20 * 60 * 1000,
     weather: { label: 'Clinton, WA', lat: CONFIG.lat, lon: CONFIG.lon, cacheKey: 'weather' },
-    tides: { label: 'Hansville', station: CONFIG.noaaStation, cacheKey: 'tides' },
+    tides: { label: 'Hansville', station: CONFIG.noaaStation, cacheKey: 'tides', surgeStation: CONFIG.tideSurgeStation, surgeLabel: 'Seattle' },
     seawater: { label: 'Port Townsend', station: '9444900', cacheKey: 'seawater_temperature_whidbey' },
     primary: { slug: 'clinton', name: 'Clinton', id: CONFIG.wsfDepartingTerminal, lat: 47.9755, lon: -122.3493 },
     secondary: { slug: 'mukilteo', name: 'Mukilteo', id: CONFIG.wsfArrivingTerminal, lat: 47.9485, lon: -122.3046 },
@@ -89,7 +91,7 @@ const FERRY_ROUTES = {
     historyDir: join(dataDir, 'ferry-history-bainbridge'),
     crossingEstimateMs: 35 * 60 * 1000,
     weather: { label: 'Bainbridge Island, WA', lat: 47.6262, lon: -122.5212, cacheKey: 'weather_bainbridge' },
-    tides: { label: 'Seattle', station: '9447130', cacheKey: 'tides_bainbridge' },
+    tides: { label: 'Seattle', station: '9447130', cacheKey: 'tides_bainbridge', surgeStation: '9447130', surgeLabel: 'Seattle' },
     primary: { slug: 'seattle', name: 'Seattle', id: 7, lat: 47.602501, lon: -122.340472 },
     secondary: { slug: 'bainbridge', name: 'Bainbridge Island', id: 3, lat: 47.622339, lon: -122.509617 },
     historyDisplay: {
@@ -117,6 +119,9 @@ const WEATHER_WAIT_FOR_FRESH_MS = 20 * 1000;
 const WEATHER_KEEP_FRESH_INTERVAL_MS = 5 * 60 * 1000;
 const SEAWATER_TEMPERATURE_CACHE_MS = 10 * 60 * 1000;
 const TIDE_CACHE_MS = 2 * 60 * 60 * 1000;
+// NOAA posts measured water levels every 6 minutes.
+const TIDE_SURGE_CACHE_MS = 6 * 60 * 1000;
+const TIDE_SURGE_LOOKBACK_MS = 3 * 60 * 60 * 1000;
 const TERMINAL_NAMES = new Map(Object.values(FERRY_ROUTES).flatMap(route => [
   [route.primary.id, route.primary.name],
   [route.secondary.id, route.secondary.name],
@@ -1537,6 +1542,68 @@ function tidesHourlyEndpoint(route = DEFAULT_FERRY_ROUTE) {
   };
 }
 
+// ── Tide surge: measured minus predicted water level at a real gauge ───
+// Hansville (subordinate) has predictions but no gauge, so the chart borrows
+// the difference between measured and predicted water level at Seattle.
+function tideSurgeEndpoint(route = DEFAULT_FERRY_ROUTE) {
+  return cachedEndpointStaleWhileRefresh(`${route.tides.cacheKey}_surge`, TIDE_SURGE_CACHE_MS, () => fetchTideSurge(route));
+}
+
+function noaaLocalStamp(date) {
+  // "YYYYMMDD HH:MM" in Pacific time, as NOAA's begin_date/end_date expect.
+  const iso = formatInTimeZoneWithOffset(date, CONFIG.timezone);
+  return `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)} ${iso.slice(11, 16)}`;
+}
+
+async function fetchNoaaSeries(station, product, beginMs, endMs) {
+  const url = `${CONFIG.noaaBaseUrl}/api/prod/datagetter` +
+    `?begin_date=${encodeURIComponent(noaaLocalStamp(new Date(beginMs)))}` +
+    `&end_date=${encodeURIComponent(noaaLocalStamp(new Date(endMs)))}` +
+    `&station=${station}&product=${product}&datum=MLLW&time_zone=lst_ldt` +
+    (product === 'predictions' ? '&interval=6' : '') +
+    `&units=english&application=whidbey_dashboard&format=json`;
+  const data = await fetchJsonWithRetry(url);
+  if (data.error) throw new Error(data.error.message || `NOAA ${product} error`);
+  return product === 'predictions' ? (data.predictions || []) : (data.data || []);
+}
+
+async function fetchTideSurge(route = DEFAULT_FERRY_ROUTE, now = Date.now()) {
+  const station = route.tides.surgeStation;
+  if (!station) throw new Error('No tide surge station configured');
+  const beginMs = now - TIDE_SURGE_LOOKBACK_MS;
+  const [measured, predicted] = await Promise.all([
+    fetchNoaaSeries(station, 'water_level', beginMs, now),
+    fetchNoaaSeries(station, 'predictions', beginMs, now),
+  ]);
+  return buildTideSurge(route, measured, predicted);
+}
+
+// Pair measured and predicted levels by identical timestamp.
+function buildTideSurge(route, measured, predicted) {
+  const predictedByTime = new Map(predicted.map(p => [p.t, Number(p.v)]));
+  const offset = pacificOffset();
+  const residuals = [];
+  for (const reading of measured) {
+    const measuredFt = Number(reading.v);
+    const predictedFt = predictedByTime.get(reading.t);
+    if (reading.v === '' || !Number.isFinite(measuredFt) || !Number.isFinite(predictedFt)) continue;
+    residuals.push({
+      t: String(reading.t).replace(' ', 'T') + ':00' + offset,
+      measuredFt,
+      predictedFt,
+      residualFt: Math.round((measuredFt - predictedFt) * 100) / 100,
+      quality: reading.q || null,
+    });
+  }
+  if (!residuals.length) throw new Error(`NOAA returned no measured water level at ${route.tides.surgeLabel || route.tides.surgeStation}`);
+  return {
+    source: 'NOAA CO-OPS',
+    station: { id: route.tides.surgeStation, label: route.tides.surgeLabel || route.tides.surgeStation },
+    latest: residuals[residuals.length - 1],
+    residuals,
+  };
+}
+
 // ── Seawater temperature (observed NOAA CO-OPS station) ────────────────
 function seawaterTemperatureEndpoint(route = DEFAULT_FERRY_ROUTE) {
   return cachedEndpoint(route.seawater.cacheKey, SEAWATER_TEMPERATURE_CACHE_MS, async () => {
@@ -2085,9 +2152,11 @@ app.get('/api/weather', weatherEndpoint(FERRY_ROUTES.whidbey));
 app.get('/api/seawater-temperature', seawaterTemperatureEndpoint(FERRY_ROUTES.whidbey));
 app.get('/api/tides', tidesEndpoint(FERRY_ROUTES.whidbey));
 app.get('/api/tides/hourly', tidesHourlyEndpoint(FERRY_ROUTES.whidbey));
+app.get('/api/tides/surge', tideSurgeEndpoint(FERRY_ROUTES.whidbey));
 app.get('/api/bainbridge/ferry/weather', weatherEndpoint(FERRY_ROUTES.bainbridge));
 app.get('/api/bainbridge/ferry/tides', tidesEndpoint(FERRY_ROUTES.bainbridge));
 app.get('/api/bainbridge/ferry/tides/hourly', tidesHourlyEndpoint(FERRY_ROUTES.bainbridge));
+app.get('/api/bainbridge/ferry/tides/surge', tideSurgeEndpoint(FERRY_ROUTES.bainbridge));
 
 // ── Ferry schedule helper (reusable for either direction) ────────────
 
@@ -2437,6 +2506,8 @@ function ferryRouteClientConfig(route = DEFAULT_FERRY_ROUTE) {
       : null,
     tidesPath: route.key === DEFAULT_FERRY_ROUTE.key ? '/api/tides' : `${route.apiPrefix}/tides`,
     tidesHourlyPath: route.key === DEFAULT_FERRY_ROUTE.key ? '/api/tides/hourly' : `${route.apiPrefix}/tides/hourly`,
+    tidesSurgePath: route.key === DEFAULT_FERRY_ROUTE.key ? '/api/tides/surge' : `${route.apiPrefix}/tides/surge`,
+    tideSurgeLabel: route.tides.surgeLabel || null,
     weatherLabel: route.weather.label,
     tideLabel: route.tides.label,
     historyDisplay: route.historyDisplay || null,
