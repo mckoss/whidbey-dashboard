@@ -678,6 +678,11 @@ test('tide surge endpoint — Seattle measured minus predicted, paired by timest
   assert.match(html, /if \(nowMs - latest\.ms > TIDE_SURGE_MAX_AGE_MS\) return null;/, 'line hides when the gauge reading is stale');
   assert.match(html, /est\. \$\{sign\}/, 'line is labeled as an estimate');
   assert.match(html, /scheduleLoader\(loadTideSurge, 6 \* 60 \* 1000\)/, 'gauge readings refresh every 6 minutes');
+  assert.match(html, /const nowFt = offsetFt === null \? predictedFt : predictedFt \+ offsetFt;/,
+    '"Now" shows prediction plus gauge offset, or the plain prediction without a usable reading');
+  assert.match(html, /id="tide-now-predicted">pred \$\{predictedFt\.toFixed\(1\)\} ft/, '"Now" keeps the prediction readable');
+  assert.match(html, /id="tide-now-offset">/, '"Now" shows the current offset');
+  assert.match(html, /buildThermometer\(nowFt,/, 'thermometer follows the adjusted height');
 });
 
 test('seawater-temperature endpoint — returns Port Townsend observed seawater temperature', async () => {

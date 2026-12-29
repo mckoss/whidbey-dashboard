@@ -220,9 +220,18 @@
       align-items: center;
       justify-content: center;
       flex-shrink: 0;
-      width: 3.2rem;
+      width: 3.6rem;
       line-height: 1.2;
     }
+    /* With a gauge offset: adjusted height big, prediction and offset small. */
+    .tide-now-detail {
+      font-size: 0.55rem;
+      line-height: 1.15;
+      color: var(--dim);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .tide-now-detail.offset { color: #facc15; }
     .tide-now-label {
       font-size: 0.6rem;
       text-transform: uppercase;
@@ -1271,6 +1280,29 @@ function tideSurgeNoteHtml(surge) {
   return `<span class="tide-surge-note">┄ est. ${sign}${Math.abs(ft).toFixed(1)} ft (${label} gauge)</span>`;
 }
 
+// "Now" block plus thermometer. With a usable gauge offset the big number is
+// the adjusted height, with the prediction and the offset shown beneath it so
+// both stay readable; without one it is the plain prediction, as before.
+function tideNowAndThermoHtml(dir, hiloPredictions) {
+  const predictedFt = dir.currentFt;
+  const surge = usableTideSurge(_lastTideSurge);
+  const offsetFt = surge ? tideSurgeOffsetAt(Date.now(), surge) : null;
+  const nowFt = offsetFt === null ? predictedFt : predictedFt + offsetFt;
+  const heights = hiloPredictions.map(p => parseFloat(p.v)).concat(nowFt);
+  const nowHtml = offsetFt === null
+    ? `<span class="tide-now-label">Now</span>
+      <span class="tide-now-value">${predictedFt.toFixed(1)}</span>
+      <span class="tide-now-unit">ft</span>`
+    : `<span class="tide-now-label">Now est.</span>
+      <span class="tide-now-value" id="tide-now-adjusted">${nowFt.toFixed(1)}</span>
+      <span class="tide-now-detail" id="tide-now-predicted">pred ${predictedFt.toFixed(1)} ft</span>
+      <span class="tide-now-detail offset" id="tide-now-offset">${offsetFt >= 0 ? '+' : '−'}${Math.abs(offsetFt).toFixed(1)} gauge</span>`;
+  return `<div class="tide-now">${nowHtml}</div>
+    <div class="tide-thermo-wrap">
+      ${buildThermometer(nowFt, Math.min(...heights), Math.max(...heights), dir.rising)}
+    </div>`;
+}
+
 function sparklineWrapHtml(hourlyPredictions) {
   return `<div class="tide-sparkline-wrap">${buildSparkline(hourlyPredictions, _lastTideSurge)}${tideSurgeNoteHtml(_lastTideSurge)}</div>`;
 }
@@ -1444,23 +1476,11 @@ async function loadTides() {
 
     const dir = getTideDirection(predictions);
 
-    // Overall min/max from all predictions for thermometer scale
-    const allHeights = predictions.map(p => parseFloat(p.v));
-    const overallMin = Math.min(...allHeights);
-    const overallMax = Math.max(...allHeights);
 
     let visualHtml = '';
     if (dir && hourly?.predictions) {
-      const thermo = buildThermometer(dir.currentFt, overallMin, overallMax, dir.rising);
       visualHtml = `<div class="tide-visual">
-        <div class="tide-now">
-          <span class="tide-now-label">Now</span>
-          <span class="tide-now-value">${dir.currentFt.toFixed(1)}</span>
-          <span class="tide-now-unit">ft</span>
-        </div>
-        <div class="tide-thermo-wrap">
-          ${thermo}
-        </div>
+        ${tideNowAndThermoHtml(dir, predictions)}
         ${sparklineWrapHtml(hourly.predictions)}
       </div>`;
     } else if (hourly?.predictions) {
@@ -2006,16 +2026,8 @@ function refreshTideVisual() {
   if (!visualWrap) return;
   const dir = getTideDirection(_lastHiloPredictions);
   if (!dir) return;
-  const allH = _lastHiloPredictions.map(p => parseFloat(p.v));
   visualWrap.innerHTML = `
-    <div class="tide-now">
-      <span class="tide-now-label">Now</span>
-      <span class="tide-now-value">${dir.currentFt.toFixed(1)}</span>
-      <span class="tide-now-unit">ft</span>
-    </div>
-    <div class="tide-thermo-wrap">
-      ${buildThermometer(dir.currentFt, Math.min(...allH), Math.max(...allH), dir.rising)}
-    </div>
+    ${tideNowAndThermoHtml(dir, _lastHiloPredictions)}
     ${sparklineWrapHtml(_lastHourlyPredictions)}`;
 }
 setInterval(refreshTideVisual, 60 * 1000);
