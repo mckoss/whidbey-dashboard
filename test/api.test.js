@@ -403,6 +403,25 @@ function testTidePredictions() {
   });
 }
 
+let lastSurgeQuery = null;
+
+// Seattle gauge, last 3 hours at 6-minute steps. Measured runs 1.50 ft above
+// predicted; the latest reading is Dec 28's 8:42 AM pair, 14.65 vs 12.92
+// (+1.73 ft). One reading is missing, as NOAA sometimes returns.
+function testSurgeSeries() {
+  const step = 6 * 60000;
+  const latestMs = Math.floor((Date.now() - 4 * 60000) / step) * step;
+  const out = [];
+  for (let ms = latestMs - 30 * step; ms <= latestMs; ms += step) {
+    const t = new Date(ms).toLocaleString('sv-SE', { timeZone: 'America/Los_Angeles' }).slice(0, 16);
+    const isLatest = ms === latestMs;
+    const predicted = isLatest ? 12.92 : 10 + ((ms / step) % 10) / 10;
+    const measured = isLatest ? 14.65 : predicted + 1.5;
+    out.push({ t, predicted: predicted.toFixed(3), measured: ms === latestMs - 10 * step ? '' : measured.toFixed(3) });
+  }
+  return out;
+}
+
 async function startNoaaFixture() {
   noaaServer = createServer((req, res) => {
     const url = new URL(req.url || '/', noaaBaseUrl || 'http://127.0.0.1');
@@ -417,6 +436,20 @@ async function startNoaaFixture() {
         metadata: { id: '9444900', name: 'Port Townsend', lat: '48.1112', lon: '-122.7597' },
         data: [{ t: `${pacificDate()} 12:00`, v: '54.5' }],
       }));
+      return;
+    }
+    if (url.searchParams.get('product') === 'water_level') {
+      lastSurgeQuery = Object.fromEntries(url.searchParams);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        metadata: { id: '9447130', name: 'Seattle' },
+        data: testSurgeSeries().map(p => ({ t: p.t, v: p.measured, s: '0.020', f: '0,0,0,0', q: 'p' })),
+      }));
+      return;
+    }
+    if (url.searchParams.get('product') === 'predictions' && url.searchParams.get('interval') === '6') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ predictions: testSurgeSeries().map(p => ({ t: p.t, v: p.predicted })) }));
       return;
     }
     if (url.searchParams.get('product') === 'predictions') {
@@ -621,6 +654,30 @@ test('static HTML — weather days are labeled by date, not position', async () 
   assert.match(html, /daily\.time\[i\] >= todayKey/, 'forecast days already past are skipped');
   assert.match(html, /t === todayKey \? 'Today' : t === tomorrowKey \? 'Tomorrow'/,
     'Today/Tomorrow labels come from the date');
+});
+
+test('tide surge endpoint — Seattle measured minus predicted, paired by timestamp', async () => {
+  const d = await getJson('/api/tides/surge');
+
+  assert.equal(d.station.id, '9447130', 'uses the Seattle gauge');
+  assert.equal(d.station.label, 'Seattle', 'labels the gauge');
+  assert.equal(d.latest.measuredFt, 14.65, 'latest measured level');
+  assert.equal(d.latest.predictedFt, 12.92, 'prediction at the same timestamp');
+  assert.equal(d.latest.residualFt, 1.73, '14.65 − 12.92 = +1.73 ft');
+  assert.equal(d.residuals.length, testSurgeSeries().length - 1, 'a missing reading is skipped, not treated as zero');
+  assert.ok(d.residuals.slice(0, -1).every(r => r.residualFt === 1.5), 'earlier residuals keep their own value');
+  assert.match(d.latest.t, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00[+-]\d{2}:00$/, 'timestamps carry an explicit Pacific offset');
+  assert.equal(lastSurgeQuery.station, '9447130');
+  assert.equal(lastSurgeQuery.datum, 'MLLW');
+  assert.equal(lastSurgeQuery.time_zone, 'lst_ldt');
+  assert.match(lastSurgeQuery.begin_date, /^\d{8} \d{2}:\d{2}$/, 'begin_date uses NOAA\'s "yyyyMMdd HH:mm" form');
+
+  const html = await readFile(join(__dirname, '../public/index.html'), 'utf8');
+  assert.match(html, /tidesSurgePath: '\/api\/tides\/surge'/, 'client knows the surge endpoint');
+  assert.match(html, /stroke="#facc15" stroke-width="1\.5" stroke-dasharray="5,3"/, 'adjusted tide is a dashed yellow line');
+  assert.match(html, /if \(nowMs - latest\.ms > TIDE_SURGE_MAX_AGE_MS\) return null;/, 'line hides when the gauge reading is stale');
+  assert.match(html, /est\. \$\{sign\}/, 'line is labeled as an estimate');
+  assert.match(html, /scheduleLoader\(loadTideSurge, 6 \* 60 \* 1000\)/, 'gauge readings refresh every 6 minutes');
 });
 
 test('seawater-temperature endpoint — returns Port Townsend observed seawater temperature', async () => {

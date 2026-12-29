@@ -195,6 +195,7 @@ only displays server-resolved estimates; it does not adjust them locally.
 | Seawater temperature | [NOAA CO-OPS](https://tidesandcurrents.noaa.gov) station 9444900 (Port Townsend) | No | 10 min | 10 min |
 | Tides (hi/lo) | [NOAA CO-OPS](https://tidesandcurrents.noaa.gov) station 9445526 | No | 2 hours | 2 hours |
 | Tides (hourly) | NOAA (cosine-interpolated from hi/lo) | No | 2 hours | 2 hours |
+| Tide surge (dashed line) | NOAA Seattle gauge 9447130, measured minus predicted water level | No | 6 min | 6 min |
 | Ferry schedule | [WSDOT Traveler API](https://www.wsdot.wa.gov/ferries/api/) | Yes (free) | 30 sec | 30 sec |
 | Ferry space | WSDOT Traveler API | Yes (free) | 30 sec | 30 sec |
 
@@ -262,6 +263,7 @@ warnings appear only for persistent or actionable feed problems:
 | `GET /api/seawater-temperature` | Latest observed seawater temperature from NOAA Port Townsend |
 | `GET /api/tides` | Hi/lo predictions, 3 days |
 | `GET /api/tides/hourly` | Cosine-interpolated hourly predictions, up to 72h |
+| `GET /api/tides/surge` | Seattle gauge measured minus predicted water level, last 3h at 6-minute steps |
 | `GET /api/ferry/clinton` | Clinton→Mukilteo schedule (today) |
 | `GET /api/ferry/mukilteo` | Mukilteo→Clinton schedule (today) |
 | `GET /api/ferry/clinton/space` | Drive-up space by departure (Clinton) |
