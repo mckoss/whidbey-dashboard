@@ -343,6 +343,7 @@
     .tide-item.high .tide-height { color: var(--tide-high); }
     .tide-item.low .tide-height { color: var(--tide-low); }
     .tide-item .tide-day { font-size: 0.7rem; color: var(--dim); margin-top: 0.15rem; }
+    .tide-item .tide-est { font-size: 0.75rem; font-weight: 600; color: #facc15; margin-left: 0.3rem; }
 
     /* --- FERRY --- */
     #ferry { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0.75rem; min-width: 0; }
@@ -1398,6 +1399,41 @@ function buildSparkline(hourlyPredictions, surgeData = null) {
   </svg>`;
 }
 
+// Next four highs and lows. With a usable gauge reading, each row also shows
+// the estimate: the prediction plus the gauge offset at that time (the latest
+// offset for future tides).
+function tideListItemsHtml(predictions) {
+  const now = new Date();
+  const surge = usableTideSurge(_lastTideSurge);
+  const cutoff48h = new Date(now.getTime() + 48 * 3600 * 1000);
+  const upcoming = predictions
+    .map(p => ({ ...p, date: new Date(p.t) }))
+    .filter(p => p.date >= new Date(now.getTime() - 3600000) && p.date <= cutoff48h)
+    .slice(0, 4);  // always exactly 4 rows - matches grid-template-rows
+
+  return upcoming.map(p => {
+    const pacDate = d => new Date(d).toLocaleDateString('en-CA', { timeZone: TZ }); // YYYY-MM-DD
+    const isToday    = pacDate(p.date) === pacDate(now);
+    const isTomorrow = pacDate(p.date) === pacDate(now.getTime() + 86400000);
+    const dayLabel = isToday ? '' : isTomorrow ? 'Tomorrow' :
+      new Date(p.date).toLocaleDateString('en-US', { timeZone: TZ, weekday: 'long' });
+    const timeStr = p.date.toLocaleTimeString('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit', hour12: true });
+    const isPast = p.date < now;
+    const predictedFt = parseFloat(p.v);
+    const estHtml = surge
+      ? ` <span class="tide-est">(est ${(predictedFt + tideSurgeOffsetAt(p.date.getTime(), surge)).toFixed(1)})</span>`
+      : '';
+    return `<div class="tide-item ${p.type === 'H' ? 'high' : 'low'} ${isPast ? 'past' : ''}">
+      <div>
+        <div class="tide-time">${timeStr}</div>
+        ${dayLabel ? `<div class="tide-day">${dayLabel}</div>` : ''}
+      </div>
+      <span class="tide-label">${p.type === 'H' ? 'High' : 'Low'}</span>
+      <div class="tide-height">${predictedFt.toFixed(1)} ft${estHtml}</div>
+    </div>`;
+  }).join('');
+}
+
 // ── Tide direction + current height ────────────────────────────────
 function getTideDirection(predictions) {
   const now = Date.now();
@@ -1471,7 +1507,6 @@ async function loadTides() {
       return;
     }
 
-    const now = new Date();
     const predictions = hilo.predictions;
 
     const dir = getTideDirection(predictions);
@@ -1487,29 +1522,7 @@ async function loadTides() {
       visualHtml = `<div class="tide-visual">${sparklineWrapHtml(hourly.predictions)}</div>`;
     }
 
-    const cutoff48h = new Date(now.getTime() + 48 * 3600 * 1000);
-    const upcoming = predictions
-      .map(p => ({ ...p, date: new Date(p.t) }))
-      .filter(p => p.date >= new Date(now.getTime() - 3600000) && p.date <= cutoff48h)
-      .slice(0, 4);  // always exactly 4 rows - matches grid-template-rows
-
-    const items = upcoming.map(p => {
-      const pacDate = d => new Date(d).toLocaleDateString('en-CA', { timeZone: TZ }); // YYYY-MM-DD
-      const isToday    = pacDate(p.date) === pacDate(now);
-      const isTomorrow = pacDate(p.date) === pacDate(now.getTime() + 86400000);
-      const dayLabel = isToday ? '' : isTomorrow ? 'Tomorrow' :
-        new Date(p.date).toLocaleDateString('en-US', { timeZone: TZ, weekday: 'long' });
-      const timeStr = p.date.toLocaleTimeString('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit', hour12: true });
-      const isPast = p.date < now;
-      return `<div class="tide-item ${p.type === 'H' ? 'high' : 'low'} ${isPast ? 'past' : ''}">
-        <div>
-          <div class="tide-time">${timeStr}</div>
-          ${dayLabel ? `<div class="tide-day">${dayLabel}</div>` : ''}
-        </div>
-        <span class="tide-label">${p.type === 'H' ? 'High' : 'Low'}</span>
-        <div class="tide-height">${parseFloat(p.v).toFixed(1)} ft</div>
-      </div>`;
-    }).join('');
+    const items = tideListItemsHtml(predictions);
 
     _lastHiloPredictions   = predictions;
     _lastHourlyPredictions = hourly?.predictions || null;
@@ -2029,6 +2042,8 @@ function refreshTideVisual() {
   visualWrap.innerHTML = `
     ${tideNowAndThermoHtml(dir, _lastHiloPredictions)}
     ${sparklineWrapHtml(_lastHourlyPredictions)}`;
+  const list = el.querySelector('.tide-list');
+  if (list) list.innerHTML = tideListItemsHtml(_lastHiloPredictions);
 }
 setInterval(refreshTideVisual, 60 * 1000);
 

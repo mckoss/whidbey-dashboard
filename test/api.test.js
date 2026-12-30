@@ -683,6 +683,10 @@ test('tide surge endpoint — Seattle measured minus predicted, paired by timest
   assert.match(html, /id="tide-now-predicted">pred \$\{predictedFt\.toFixed\(1\)\} ft/, '"Now" keeps the prediction readable');
   assert.match(html, /id="tide-now-offset">/, '"Now" shows the current offset');
   assert.match(html, /buildThermometer\(nowFt,/, 'thermometer follows the adjusted height');
+  assert.match(html, /\(est \$\{\(predictedFt \+ tideSurgeOffsetAt\(p\.date\.getTime\(\), surge\)\)\.toFixed\(1\)\}\)/,
+    'high/low rows show the prediction plus the gauge offset');
+  assert.match(html, /if \(list\) list\.innerHTML = tideListItemsHtml\(_lastHiloPredictions\);/,
+    'high/low estimates update when the gauge refreshes');
 });
 
 test('seawater-temperature endpoint — returns Port Townsend observed seawater temperature', async () => {
