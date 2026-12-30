@@ -122,6 +122,10 @@ const TIDE_CACHE_MS = 2 * 60 * 60 * 1000;
 // NOAA posts measured water levels every 6 minutes.
 const TIDE_SURGE_CACHE_MS = 6 * 60 * 1000;
 const TIDE_SURGE_LOOKBACK_MS = 3 * 60 * 60 * 1000;
+// A gauge reading older than this is not used to adjust the tide.
+const TIDE_SURGE_MAX_AGE_MS = 45 * 60 * 1000;
+// How long a tide request waits for a first gauge reading after startup.
+const TIDE_SURGE_WAIT_MS = 8 * 1000;
 const TERMINAL_NAMES = new Map(Object.values(FERRY_ROUTES).flatMap(route => [
   [route.primary.id, route.primary.name],
   [route.secondary.id, route.secondary.name],
@@ -1503,10 +1507,10 @@ function buildHourlyTideData(data) {
 }
 
 function tidesEndpoint(route = DEFAULT_FERRY_ROUTE) {
-  return cachedEndpoint(route.tides.cacheKey, TIDE_CACHE_MS, async () => {
+  return withTideSurgeResponse(route, cachedEndpoint(route.tides.cacheKey, TIDE_CACHE_MS, async () => {
   const data = await fetchNoaaTidePredictions(route);
   return normalizeTidePredictions(data);
-  });
+  }));
 }
 
 // ── Tides (hourly interpolated, 72h) — for sparkline graph ──────────────
@@ -1514,7 +1518,7 @@ function tidesEndpoint(route = DEFAULT_FERRY_ROUTE) {
 // We generate smooth hourly points via cosine interpolation between hi/lo events.
 function tidesHourlyEndpoint(route = DEFAULT_FERRY_ROUTE) {
   const cacheKey = `${route.tides.cacheKey}_hourly`;
-  return async (req, res) => {
+  return withTideSurgeResponse(route, async (req, res) => {
     const hit = getCached(cacheKey);
     if (hit) return res.json(hit.data);
 
@@ -1539,14 +1543,103 @@ function tidesHourlyEndpoint(route = DEFAULT_FERRY_ROUTE) {
       }
       res.status(500).json({ error: e.message });
     }
-  };
+  });
 }
 
 // ── Tide surge: measured minus predicted water level at a real gauge ───
 // Hansville (subordinate) has predictions but no gauge, so the chart borrows
 // the difference between measured and predicted water level at Seattle.
+function tideSurgeCacheKey(route) {
+  return `${route.tides.cacheKey}_surge`;
+}
+
 function tideSurgeEndpoint(route = DEFAULT_FERRY_ROUTE) {
-  return cachedEndpointStaleWhileRefresh(`${route.tides.cacheKey}_surge`, TIDE_SURGE_CACHE_MS, () => fetchTideSurge(route));
+  return cachedEndpointStaleWhileRefresh(tideSurgeCacheKey(route), TIDE_SURGE_CACHE_MS, () => fetchTideSurge(route));
+}
+
+function refreshTideSurge(route) {
+  return refreshCacheInBackground(tideSurgeCacheKey(route), TIDE_SURGE_CACHE_MS, () => fetchTideSurge(route));
+}
+
+// The server polls the gauge on its own every 6 minutes, so a page always
+// gets a current offset. A failed poll keeps the last good reading, which
+// stays in use until it is older than TIDE_SURGE_MAX_AGE_MS.
+function keepTideSurgeFresh() {
+  for (const route of Object.values(FERRY_ROUTES)) {
+    if (!route.tides.surgeStation) continue;
+    const entry = getStale(tideSurgeCacheKey(route));
+    if (!entry || Date.now() > entry.expiresAt) refreshTideSurge(route);
+  }
+}
+
+// The gauge offset to apply now, or null if there is no reading within
+// TIDE_SURGE_MAX_AGE_MS.
+function currentTideSurge(route, now = Date.now()) {
+  const data = getStale(tideSurgeCacheKey(route))?.data;
+  const latestMs = Date.parse(data?.latest?.t || '');
+  if (!Number.isFinite(latestMs) || now - latestMs > TIDE_SURGE_MAX_AGE_MS) return null;
+  const residuals = (data.residuals || [])
+    .map(r => ({ ms: Date.parse(r.t), ft: Number(r.residualFt) }))
+    .filter(r => Number.isFinite(r.ms) && Number.isFinite(r.ft))
+    .sort((a, b) => a.ms - b.ms);
+  return {
+    station: data.station,
+    offsetFt: Number(data.latest.residualFt),
+    observedAt: data.latest.t,
+    ageMinutes: Math.round((now - latestMs) / 60000),
+    residuals,
+    latestMs,
+  };
+}
+
+// Up to the latest reading, the offset measured at that time; after it, the
+// latest offset.
+function tideSurgeOffsetAt(ms, surge) {
+  if (ms >= surge.latestMs || !surge.residuals.length) return surge.offsetFt;
+  let offset = surge.residuals[0].ft;
+  for (const r of surge.residuals) {
+    if (r.ms > ms) break;
+    offset = r.ft;
+  }
+  return offset;
+}
+
+// Attach the current gauge offset to a tide response: `surge` says what is
+// applied (null when there is no usable reading) and each prediction gains
+// `estV`, the prediction plus the offset. Computed per response, so a cached
+// prediction set always carries the latest offset.
+function addTideSurge(data, route) {
+  if (!data || !Array.isArray(data.predictions)) return data;
+  const surge = currentTideSurge(route);
+  if (!surge) return { ...data, surge: null };
+  return {
+    ...data,
+    surge: {
+      station: surge.station,
+      offsetFt: surge.offsetFt,
+      observedAt: surge.observedAt,
+      ageMinutes: surge.ageMinutes,
+    },
+    predictions: data.predictions.map(p => {
+      const v = Number(p.v);
+      const ms = Date.parse(p.t);
+      if (!Number.isFinite(v) || !Number.isFinite(ms)) return p;
+      return { ...p, estV: (v + tideSurgeOffsetAt(ms, surge)).toFixed(3) };
+    }),
+  };
+}
+
+function withTideSurgeResponse(route, handler) {
+  return async (req, res) => {
+    // Right after startup there may be no reading yet: wait briefly for the
+    // first one so the page's first draw includes the offset.
+    if (route.tides.surgeStation && !currentTideSurge(route)) {
+      await withDeadline(refreshTideSurge(route), TIDE_SURGE_WAIT_MS, 'tide surge refresh').catch(() => {});
+    }
+    const json = res.json.bind(res);
+    res.json = data => json(addTideSurge(data, route));
+    return handler(req, res);
+  };
 }
 
 function noaaLocalStamp(date) {
@@ -4537,5 +4630,7 @@ app.listen(listenPort, () => {
   setTimeout(sample, 15 * 1000).unref?.();
   setInterval(sample, FERRY_HISTORY_SAMPLE_INTERVAL_MS).unref?.();
   setTimeout(keepWeatherFresh, 5 * 1000).unref?.();
+  setTimeout(keepTideSurgeFresh, 5 * 1000).unref?.();
+  setInterval(keepTideSurgeFresh, 60 * 1000).unref?.();
   setInterval(keepWeatherFresh, WEATHER_KEEP_FRESH_INTERVAL_MS).unref?.();
 });

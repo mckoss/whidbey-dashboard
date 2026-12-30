@@ -673,20 +673,38 @@ test('tide surge endpoint — Seattle measured minus predicted, paired by timest
   assert.match(lastSurgeQuery.begin_date, /^\d{8} \d{2}:\d{2}$/, 'begin_date uses NOAA\'s "yyyyMMdd HH:mm" form');
 
   const html = await readFile(join(__dirname, '../public/index.html'), 'utf8');
-  assert.match(html, /tidesSurgePath: '\/api\/tides\/surge'/, 'client knows the surge endpoint');
   assert.match(html, /stroke="#facc15" stroke-width="1\.5" stroke-dasharray="5,3"/, 'adjusted tide is a dashed yellow line');
-  assert.match(html, /if \(nowMs - latest\.ms > TIDE_SURGE_MAX_AGE_MS\) return null;/, 'line hides when the gauge reading is stale');
   assert.match(html, /est\. \$\{sign\}/, 'line is labeled as an estimate');
-  assert.match(html, /scheduleLoader\(loadTideSurge, 6 \* 60 \* 1000\)/, 'gauge readings refresh every 6 minutes');
   assert.match(html, /const nowFt = offsetFt === null \? predictedFt : predictedFt \+ offsetFt;/,
     '"Now" shows prediction plus gauge offset, or the plain prediction without a usable reading');
   assert.match(html, /id="tide-now-predicted">pred \$\{predictedFt\.toFixed\(1\)\} ft/, '"Now" keeps the prediction readable');
   assert.match(html, /id="tide-now-offset">/, '"Now" shows the current offset');
   assert.match(html, /buildThermometer\(nowFt,/, 'thermometer follows the adjusted height');
-  assert.match(html, /\(est \$\{\(predictedFt \+ tideSurgeOffsetAt\(p\.date\.getTime\(\), surge\)\)\.toFixed\(1\)\}\)/,
-    'high/low rows show the prediction plus the gauge offset');
-  assert.match(html, /if \(list\) list\.innerHTML = tideListItemsHtml\(_lastHiloPredictions\);/,
-    'high/low estimates update when the gauge refreshes');
+  assert.match(html, /_lastTideSurge = hilo\.surge \|\| null;/, 'page takes the offset from the tide response');
+  assert.match(html, /const estFt = parseFloat\(p\.estV\);/, 'high/low rows display the server estimate');
+  assert.doesNotMatch(html, /tideSurgeOffsetAt|usableTideSurge|loadTideSurge/, 'no gauge arithmetic or gauge polling in the page');
+  assert.match(html, /scheduleLoader\(loadTides,  6 \* 60 \* 1000\);/, 'tides poll every 6 minutes to pick up new offsets');
+});
+
+test('tide endpoints — server applies the gauge offset to predictions', async () => {
+  const hilo = await getJson('/api/tides');
+  assert.ok(hilo.surge, 'hi/lo response carries the applied offset');
+  assert.equal(hilo.surge.offsetFt, 1.73, 'offset is the latest Seattle residual');
+  assert.equal(hilo.surge.station.label, 'Seattle');
+  assert.ok(hilo.surge.ageMinutes <= 45, 'offset comes from a current reading');
+  const future = hilo.predictions.filter(p => Date.parse(p.t) > Date.now());
+  assert.ok(future.length >= 4, 'has upcoming highs and lows');
+  for (const p of future) {
+    assert.equal(Number(p.estV).toFixed(2), (Number(p.v) + 1.73).toFixed(2), `estV is prediction + 1.73 at ${p.t}`);
+  }
+
+  const hourly = await getJson('/api/tides/hourly');
+  assert.equal(hourly.surge?.offsetFt, 1.73, 'hourly response carries the same offset');
+  assert.ok(hourly.predictions.every(p => Number.isFinite(Number(p.estV))), 'every hourly point has an estimate');
+
+  const source = await readFile(join(__dirname, '../server.js'), 'utf8');
+  assert.match(source, /now - latestMs > TIDE_SURGE_MAX_AGE_MS\) return null;/, 'server drops readings older than the limit');
+  assert.match(source, /setInterval\(keepTideSurgeFresh, 60 \* 1000\)/, 'server polls the gauge on its own');
 });
 
 test('seawater-temperature endpoint — returns Port Townsend observed seawater temperature', async () => {
