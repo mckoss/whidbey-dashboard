@@ -1608,9 +1608,45 @@ function tideSurgeOffsetAt(ms, surge) {
 // applied (null when there is no usable reading) and each prediction gains
 // `estV`, the prediction plus the offset. Computed per response, so a cached
 // prediction set always carries the latest offset.
+// Current predicted height, cosine-interpolated between the hi/lo events on
+// either side of now, and whether the tide is rising. Null outside the data.
+function tideNowFromEvents(predictions, nowMs = Date.now()) {
+  const events = predictions
+    .map(p => ({ ms: Date.parse(p.t), v: Number(p.v), type: p.type }))
+    .filter(e => Number.isFinite(e.ms) && Number.isFinite(e.v))
+    .sort((a, b) => a.ms - b.ms);
+  const nextIndex = events.findIndex(e => e.ms > nowMs);
+  if (nextIndex <= 0) return null;
+  const last = events[nextIndex - 1];
+  const next = events[nextIndex];
+  const t = Math.min(1, Math.max(0, (nowMs - last.ms) / (next.ms - last.ms)));
+  return {
+    predictedFt: last.v + (next.v - last.v) * (1 - Math.cos(Math.PI * t)) / 2,
+    rising: next.type === 'H',
+  };
+}
+
+// For a hi/lo response: "Now" as the page shows it — predicted height, the
+// gauge offset and the adjusted height (both null without a usable reading).
+function tideNowSummary(predictions, surge, nowMs = Date.now()) {
+  const current = tideNowFromEvents(predictions, nowMs);
+  if (!current) return null;
+  const round = v => Math.round(v * 100) / 100;
+  const offsetFt = surge ? surge.offsetFt : null;
+  return {
+    at: new Date(nowMs).toISOString(),
+    predictedFt: round(current.predictedFt),
+    offsetFt,
+    adjustedFt: offsetFt === null ? null : round(current.predictedFt + offsetFt),
+    rising: current.rising,
+  };
+}
+
 function addTideSurge(data, route) {
   if (!data || !Array.isArray(data.predictions)) return data;
   const surge = currentTideSurge(route);
+  const isHighLow = data.predictions.some(p => p.type === 'H' || p.type === 'L');
+  if (isHighLow) data = { ...data, now: tideNowSummary(data.predictions, surge) };
   if (!surge) return { ...data, surge: null };
   return {
     ...data,

@@ -1257,13 +1257,13 @@ function tideSurgeNoteHtml(surge) {
   return `<span class="tide-surge-note">┄ est. ${sign}${Math.abs(ft).toFixed(1)} ft (${label} gauge)</span>`;
 }
 
-// "Now" block plus thermometer. With a usable gauge offset the big number is
-// the adjusted height, with the prediction and the offset shown beneath it so
-// both stay readable; without one it is the plain prediction, as before.
-function tideNowAndThermoHtml(dir, hiloPredictions) {
-  const predictedFt = dir.currentFt;
-  const offsetFt = _lastTideSurge ? Number(_lastTideSurge.offsetFt) : null;
-  const nowFt = offsetFt === null ? predictedFt : predictedFt + offsetFt;
+// "Now" block plus thermometer, displaying the server's `now` summary. With a
+// gauge offset the big number is the adjusted height, with the prediction and
+// the offset beneath it; without one it is the plain prediction.
+function tideNowAndThermoHtml(now, hiloPredictions) {
+  const predictedFt = Number(now.predictedFt);
+  const offsetFt = now.offsetFt === null || now.offsetFt === undefined ? null : Number(now.offsetFt);
+  const nowFt = offsetFt === null ? predictedFt : Number(now.adjustedFt);
   const heights = hiloPredictions.map(p => parseFloat(p.v)).concat(nowFt);
   const nowHtml = offsetFt === null
     ? `<span class="tide-now-label">Now</span>
@@ -1275,7 +1275,7 @@ function tideNowAndThermoHtml(dir, hiloPredictions) {
       <span class="tide-now-detail offset" id="tide-now-offset">${offsetFt >= 0 ? '+' : '−'}${Math.abs(offsetFt).toFixed(1)} gauge</span>`;
   return `<div class="tide-now">${nowHtml}</div>
     <div class="tide-thermo-wrap">
-      ${buildThermometer(nowFt, Math.min(...heights), Math.max(...heights), dir.rising)}
+      ${buildThermometer(nowFt, Math.min(...heights), Math.max(...heights), now.rising)}
     </div>`;
 }
 
@@ -1408,26 +1408,8 @@ function tideListItemsHtml(predictions) {
   }).join('');
 }
 
-// ── Tide direction + current height ────────────────────────────────
-function getTideDirection(predictions) {
-  const now = Date.now();
-  const future = predictions.filter(p => new Date(p.t).getTime() > now);
-  const past   = predictions.filter(p => new Date(p.t).getTime() <= now);
-  if (!future.length || !past.length) return null;
-  const lastEvent = past[past.length - 1];
-  const nextEvent = future[0];
-  const isRising  = nextEvent.type === 'H';
-  const lastMs = new Date(lastEvent.t).getTime();
-  const nextMs = new Date(nextEvent.t).getTime();
-  const t = Math.min(1, Math.max(0, (now - lastMs) / (nextMs - lastMs)));
-  const fromH = parseFloat(lastEvent.v);
-  const toH   = parseFloat(nextEvent.v);
-  const currentFt = fromH + (toH - fromH) * (1 - Math.cos(Math.PI * t)) / 2;
-  return { rising: isRising, currentFt, fromHeight: fromH, toHeight: toH, nextEvent };
-}
-// ── Tide data cache (used by loadTides + refreshTideVisual) ─────────────────────
+// ── Tide data cache (used by loadTides and the tide age tag) ─────────────────────
 let _lastHourlyPredictions = null;
-let _lastHiloPredictions   = null;
 
 // ── Shared crawl message state ────────────────────────────────────────
 let routeFerryAlerts = [];
@@ -1484,13 +1466,10 @@ async function loadTides() {
     const predictions = hilo.predictions;
     _lastTideSurge = hilo.surge || null;
 
-    const dir = getTideDirection(predictions);
-
-
     let visualHtml = '';
-    if (dir && hourly?.predictions) {
+    if (hilo.now && hourly?.predictions) {
       visualHtml = `<div class="tide-visual">
-        ${tideNowAndThermoHtml(dir, predictions)}
+        ${tideNowAndThermoHtml(hilo.now, predictions)}
         ${sparklineWrapHtml(hourly.predictions)}
       </div>`;
     } else if (hourly?.predictions) {
@@ -1499,7 +1478,6 @@ async function loadTides() {
 
     const items = tideListItemsHtml(predictions);
 
-    _lastHiloPredictions   = predictions;
     _lastHourlyPredictions = hourly?.predictions || null;
     if (!hilo._stale) markFresh('tides');
     el.innerHTML = `<div class="card-title">Tides · ${escapeHtml(FERRY_ROUTE.tideLabel || 'Hansville')} ${tideAgeTag()}</div>
@@ -2005,22 +1983,7 @@ async function loadFerry() {
   }
 }
 
-// ── Tide visual 1-minute refresh ───────────────────────────────────────────────────
-function refreshTideVisual() {
-  if (!_lastHourlyPredictions || !_lastHiloPredictions) return;
-  const el = document.getElementById('tides');
-  if (!el) return;
-  const visualWrap = el.querySelector('.tide-visual');
-  if (!visualWrap) return;
-  const dir = getTideDirection(_lastHiloPredictions);
-  if (!dir) return;
-  visualWrap.innerHTML = `
-    ${tideNowAndThermoHtml(dir, _lastHiloPredictions)}
-    ${sparklineWrapHtml(_lastHourlyPredictions)}`;
-  const list = el.querySelector('.tide-list');
-  if (list) list.innerHTML = tideListItemsHtml(_lastHiloPredictions);
-}
-setInterval(refreshTideVisual, 60 * 1000);
+
 
 
 
@@ -2085,9 +2048,10 @@ window.addEventListener?.('pageshow', e => { if (e.persisted) loaderRunners.forE
 const WEATHER_POLL_MS = 5 * 60 * 1000;
 scheduleLoader(loadWeather, WEATHER_POLL_MS);
 scheduleLoader(refreshSeawaterTemperature, 10 * 60 * 1000); // 10 min, retry 5 min
-// Tides poll every 6 minutes: predictions come from the server's 2-hour
-// cache, and each response carries the server's latest gauge offset.
-scheduleLoader(loadTides,  6 * 60 * 1000);     // 6 min, retry 5 min
+// Tides poll every minute, answered from the server's cache. Each response
+// carries the server's "Now" height, gauge offset and estimates, so the page
+// does no tide arithmetic and "Now" stays current to the minute.
+scheduleLoader(loadTides,  60 * 1000);         // 1 min, retry 5 min
 scheduleLoader(loadFerry,   30 * 1000);        // 30 sec,  retry 5 min
 
 // ── Client config: version ────────────────────────────────
