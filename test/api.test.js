@@ -675,7 +675,7 @@ test('tide surge endpoint — Seattle measured minus predicted, paired by timest
   const html = await readFile(join(__dirname, '../public/index.html'), 'utf8');
   assert.match(html, /stroke="#facc15" stroke-width="1\.5" stroke-dasharray="5,3"/, 'adjusted tide is a dashed yellow line');
   assert.match(html, /est\. \$\{sign\}/, 'line is labeled as an estimate');
-  assert.match(html, /const nowFt = offsetFt === null \? predictedFt : predictedFt \+ offsetFt;/,
+  assert.match(html, /const nowFt = offsetFt === null \? predictedFt : Number\(now\.adjustedFt\);/,
     '"Now" shows prediction plus gauge offset, or the plain prediction without a usable reading');
   assert.match(html, /id="tide-now-predicted">pred \$\{predictedFt\.toFixed\(1\)\} ft/, '"Now" keeps the prediction readable');
   assert.match(html, /id="tide-now-offset">/, '"Now" shows the current offset');
@@ -683,7 +683,9 @@ test('tide surge endpoint — Seattle measured minus predicted, paired by timest
   assert.match(html, /_lastTideSurge = hilo\.surge \|\| null;/, 'page takes the offset from the tide response');
   assert.match(html, /const estFt = parseFloat\(p\.estV\);/, 'high/low rows display the server estimate');
   assert.doesNotMatch(html, /tideSurgeOffsetAt|usableTideSurge|loadTideSurge/, 'no gauge arithmetic or gauge polling in the page');
-  assert.match(html, /scheduleLoader\(loadTides,  6 \* 60 \* 1000\);/, 'tides poll every 6 minutes to pick up new offsets');
+  assert.match(html, /scheduleLoader\(loadTides,  60 \* 1000\);/, 'tides poll every minute so "Now" stays current');
+  assert.match(html, /tideNowAndThermoHtml\(hilo\.now, predictions\)/, '"Now" displays the server summary');
+  assert.doesNotMatch(html, /getTideDirection|refreshTideVisual/, 'no tide interpolation in the page');
 });
 
 test('tide endpoints — server applies the gauge offset to predictions', async () => {
@@ -698,8 +700,20 @@ test('tide endpoints — server applies the gauge offset to predictions', async 
     assert.equal(Number(p.estV).toFixed(2), (Number(p.v) + 1.73).toFixed(2), `estV is prediction + 1.73 at ${p.t}`);
   }
 
+  assert.ok(hilo.now, 'hi/lo response carries the server "Now" summary');
+  assert.ok(Number.isFinite(hilo.now.predictedFt), 'now.predictedFt is numeric');
+  assert.equal(hilo.now.offsetFt, 1.73, 'now.offsetFt is the applied offset');
+  assert.equal(hilo.now.adjustedFt, Math.round((hilo.now.predictedFt + 1.73) * 100) / 100, 'now.adjustedFt = predicted + offset');
+  assert.equal(typeof hilo.now.rising, 'boolean', 'now.rising says the direction');
+  const events = hilo.predictions.map(p => ({ ms: Date.parse(p.t), v: Number(p.v) })).sort((a, b) => a.ms - b.ms);
+  const next = events.find(e => e.ms > Date.now());
+  const last = [...events].reverse().find(e => e.ms <= Date.now());
+  assert.ok(hilo.now.predictedFt >= Math.min(last.v, next.v) - 0.01 && hilo.now.predictedFt <= Math.max(last.v, next.v) + 0.01,
+    'now.predictedFt lies between the surrounding high and low');
+
   const hourly = await getJson('/api/tides/hourly');
   assert.equal(hourly.surge?.offsetFt, 1.73, 'hourly response carries the same offset');
+  assert.equal(hourly.now, undefined, 'hourly response has no "Now" summary');
   assert.ok(hourly.predictions.every(p => Number.isFinite(Number(p.estV))), 'every hourly point has an estimate');
 
   const source = await readFile(join(__dirname, '../server.js'), 'utf8');
