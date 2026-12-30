@@ -797,7 +797,6 @@ const FERRY_ROUTE = window.__FERRY_ROUTE__ || {
   seawaterPath: '/api/seawater-temperature',
   tidesPath: '/api/tides',
   tidesHourlyPath: '/api/tides/hourly',
-  tidesSurgePath: '/api/tides/surge',
   tideSurgeLabel: 'Seattle',
   weatherLabel: 'Clinton, WA',
   tideLabel: 'Hansville',
@@ -1244,38 +1243,15 @@ function buildThermometer(currentFt, minFt, maxFt, rising) {
 
 // ── Tide sparkline with 3-hour time markers ──────────────────────
 // ── Adjusted tide (measured surge at a real gauge) ────────────────────
-// Hansville has predictions only. The dashed line adds the measured-minus-
-// predicted difference from the Seattle gauge: at times up to the latest
-// reading, the difference measured then; after it, the latest one.
-const TIDE_SURGE_MAX_AGE_MS = 45 * 60 * 1000;
+// The server polls the Seattle gauge and attaches the result to every tide
+// response: `surge` is the offset it applied (null when no usable reading)
+// and each prediction carries `estV`, the prediction plus that offset. The
+// page only displays them.
 let _lastTideSurge = null;
 
-function usableTideSurge(surge, nowMs = Date.now()) {
-  if (!surge || surge.error || !Array.isArray(surge.residuals) || !surge.residuals.length) return null;
-  const residuals = surge.residuals
-    .map(r => ({ ms: new Date(r.t).getTime(), ft: Number(r.residualFt) }))
-    .filter(r => Number.isFinite(r.ms) && Number.isFinite(r.ft))
-    .sort((a, b) => a.ms - b.ms);
-  if (!residuals.length) return null;
-  const latest = residuals[residuals.length - 1];
-  if (nowMs - latest.ms > TIDE_SURGE_MAX_AGE_MS) return null;  // missing or stale: hide the line
-  return { residuals, latest };
-}
-
-function tideSurgeOffsetAt(ms, surge) {
-  if (ms >= surge.latest.ms) return surge.latest.ft;
-  let offset = surge.residuals[0].ft;
-  for (const r of surge.residuals) {
-    if (r.ms > ms) break;
-    offset = r.ft;
-  }
-  return offset;
-}
-
 function tideSurgeNoteHtml(surge) {
-  const usable = usableTideSurge(surge);
-  if (!usable) return '';
-  const ft = usable.latest.ft;
+  if (!surge) return '';
+  const ft = Number(surge.offsetFt);
   const sign = ft >= 0 ? '+' : '−';
   const label = escapeHtml(surge.station?.label || FERRY_ROUTE.tideSurgeLabel || 'gauge');
   return `<span class="tide-surge-note">┄ est. ${sign}${Math.abs(ft).toFixed(1)} ft (${label} gauge)</span>`;
@@ -1286,8 +1262,7 @@ function tideSurgeNoteHtml(surge) {
 // both stay readable; without one it is the plain prediction, as before.
 function tideNowAndThermoHtml(dir, hiloPredictions) {
   const predictedFt = dir.currentFt;
-  const surge = usableTideSurge(_lastTideSurge);
-  const offsetFt = surge ? tideSurgeOffsetAt(Date.now(), surge) : null;
+  const offsetFt = _lastTideSurge ? Number(_lastTideSurge.offsetFt) : null;
   const nowFt = offsetFt === null ? predictedFt : predictedFt + offsetFt;
   const heights = hiloPredictions.map(p => parseFloat(p.v)).concat(nowFt);
   const nowHtml = offsetFt === null
@@ -1305,14 +1280,14 @@ function tideNowAndThermoHtml(dir, hiloPredictions) {
 }
 
 function sparklineWrapHtml(hourlyPredictions) {
-  return `<div class="tide-sparkline-wrap">${buildSparkline(hourlyPredictions, _lastTideSurge)}${tideSurgeNoteHtml(_lastTideSurge)}</div>`;
+  return `<div class="tide-sparkline-wrap">${buildSparkline(hourlyPredictions)}${tideSurgeNoteHtml(_lastTideSurge)}</div>`;
 }
 
-function buildSparkline(hourlyPredictions, surgeData = null) {
+function buildSparkline(hourlyPredictions) {
   if (!hourlyPredictions || hourlyPredictions.length < 2) return '';
 
   const samples = hourlyPredictions
-    .map(p => ({ t: new Date(p.t), v: parseFloat(p.v) }))
+    .map(p => ({ t: new Date(p.t), v: parseFloat(p.v), est: p.estV === undefined ? NaN : parseFloat(p.estV) }))
     .filter(p => Number.isFinite(p.t.getTime()) && Number.isFinite(p.v))
     .sort((a, b) => a.t - b.t);
   if (samples.length < 2) return '';
@@ -1331,10 +1306,9 @@ function buildSparkline(hourlyPredictions, surgeData = null) {
 
   const visibleSamples = samples.filter(p => p.t.getTime() >= startMs2 && p.t.getTime() <= endMs2);
   if (visibleSamples.length < 2) return '';
-  const surge = usableTideSurge(surgeData);
-  const adjustedSamples = surge
-    ? visibleSamples.map(p => ({ t: p.t, v: p.v + tideSurgeOffsetAt(p.t.getTime(), surge) }))
-    : [];
+  const adjustedSamples = visibleSamples
+    .filter(p => Number.isFinite(p.est))
+    .map(p => ({ t: p.t, v: p.est }));
   // Scale to fit both lines so the dashed one never clips.
   const values = visibleSamples.map(p => p.v).concat(adjustedSamples.map(p => p.v));
   const minV = Math.min(...values);
@@ -1404,7 +1378,6 @@ function buildSparkline(hourlyPredictions, surgeData = null) {
 // offset for future tides).
 function tideListItemsHtml(predictions) {
   const now = new Date();
-  const surge = usableTideSurge(_lastTideSurge);
   const cutoff48h = new Date(now.getTime() + 48 * 3600 * 1000);
   const upcoming = predictions
     .map(p => ({ ...p, date: new Date(p.t) }))
@@ -1420,8 +1393,9 @@ function tideListItemsHtml(predictions) {
     const timeStr = p.date.toLocaleTimeString('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit', hour12: true });
     const isPast = p.date < now;
     const predictedFt = parseFloat(p.v);
-    const estHtml = surge
-      ? ` <span class="tide-est">(est ${(predictedFt + tideSurgeOffsetAt(p.date.getTime(), surge)).toFixed(1)})</span>`
+    const estFt = parseFloat(p.estV);
+    const estHtml = Number.isFinite(estFt)
+      ? ` <span class="tide-est">(est ${estFt.toFixed(1)})</span>`
       : '';
     return `<div class="tide-item ${p.type === 'H' ? 'high' : 'low'} ${isPast ? 'past' : ''}">
       <div>
@@ -1494,8 +1468,8 @@ async function loadTides() {
   const el = document.getElementById('tides');
   try {
     const [hiloRes, hourlyRes] = await Promise.allSettled([
-      fetch(FERRY_ROUTE.tidesPath || '/api/tides').then(r => r.json()),
-      fetch(FERRY_ROUTE.tidesHourlyPath || '/api/tides/hourly').then(r => r.json()),
+      fetch(FERRY_ROUTE.tidesPath || '/api/tides', { cache: 'no-store' }).then(r => r.json()),
+      fetch(FERRY_ROUTE.tidesHourlyPath || '/api/tides/hourly', { cache: 'no-store' }).then(r => r.json()),
     ]);
 
     const hilo = hiloRes.status === 'fulfilled' ? hiloRes.value : null;
@@ -1508,6 +1482,7 @@ async function loadTides() {
     }
 
     const predictions = hilo.predictions;
+    _lastTideSurge = hilo.surge || null;
 
     const dir = getTideDirection(predictions);
 
@@ -2047,21 +2022,7 @@ function refreshTideVisual() {
 }
 setInterval(refreshTideVisual, 60 * 1000);
 
-// Seattle gauge readings arrive every 6 minutes, far more often than the
-// 2-hour tide prediction refresh, so they load on their own schedule.
-async function loadTideSurge() {
-  try {
-    const res = await fetch(FERRY_ROUTE.tidesSurgePath || '/api/tides/surge', { cache: 'no-store' });
-    const data = await res.json();
-    _lastTideSurge = res.ok && !data.error ? data : null;
-  } catch (e) {
-    _lastTideSurge = null;
-    throw e;
-  } finally {
-    refreshTideVisual();
-  }
-  return _lastTideSurge?._stale ? { retrySoon: true, retryMs: 60 * 1000 } : null;
-}
+
 
 // ── Init ───────────────────────────────────────────────────────────────
 // ── Resilient loader: retries every 5 min on failure, normal interval on success ──
@@ -2124,8 +2085,9 @@ window.addEventListener?.('pageshow', e => { if (e.persisted) loaderRunners.forE
 const WEATHER_POLL_MS = 5 * 60 * 1000;
 scheduleLoader(loadWeather, WEATHER_POLL_MS);
 scheduleLoader(refreshSeawaterTemperature, 10 * 60 * 1000); // 10 min, retry 5 min
-scheduleLoader(loadTides,  120 * 60 * 1000);   // 2 hours, retry 5 min
-scheduleLoader(loadTideSurge, 6 * 60 * 1000);  // Seattle gauge: 6 min
+// Tides poll every 6 minutes: predictions come from the server's 2-hour
+// cache, and each response carries the server's latest gauge offset.
+scheduleLoader(loadTides,  6 * 60 * 1000);     // 6 min, retry 5 min
 scheduleLoader(loadFerry,   30 * 1000);        // 30 sec,  retry 5 min
 
 // ── Client config: version ────────────────────────────────
